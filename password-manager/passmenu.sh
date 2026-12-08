@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 
 PASS_BIN=${PASS_BIN:-"$HOME/scripts/password-manager/pass"}
-PASS_DB=${PASS_DB:-"$HOME/passwords.gpg"}
+PASS_DB=${PASS_DB:-"$HOME/passwords"}
 PASS_TIMEOUT=${PASS_TIMEOUT:-15}
 CACHE_SECONDS=${CACHE_SECONDS:-45}
 

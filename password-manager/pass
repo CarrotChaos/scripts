@@ -12,7 +12,7 @@ esac
 PASS_DIR=$(CDPATH= cd -P "$(dirname "$PASS_SCRIPT")" 2>/dev/null && pwd) ||
     PASS_DIR=.
 
-DB=${PASS_DB:-$HOME/passwords.gpg}
+DB=${PASS_DB:-$HOME/passwords}
 TAB=$(printf '\t')
 EDITOR_CMD=${VISUAL:-${EDITOR:-vi}}
 WORK= NEWDB= DB_WAS_OLD=no
@@ -856,8 +856,6 @@ edit_entry() {
     url=$(edit_field URL)
 
     # Notes are everything after the Notes: marker; an empty section is OK.
-    grep -q '^Notes:$' "$WORK/entry" ||
-        die "Missing Notes field."
     sed -n '/^Notes:$/,$p' "$WORK/entry" |
         sed '1d' > "$WORK/notes" ||
         die "Cannot read edited notes."

@@ -1,21 +1,38 @@
 # Bash completion for the custom GPG-backed pass application.
-# Source this file from ~/.bashrc.
 
 # Keep email addresses together during completion.
 if [[ ${COMP_WORDBREAKS-} == *'@'* ]]; then
     COMP_WORDBREAKS=${COMP_WORDBREAKS//@/}
 fi
 
+# Executable location.
 _pass_completion_fetch_ids() {
     local pass_bin=${PASS_COMPLETION_BIN:-"$HOME/scripts/password-manager/pass"}
 
     [[ -x $pass_bin ]] || return 1
 
-    # Unlock the database using the normal application flow.
     command "$pass_bin" open >/dev/null 2>&1 || return 1
-
-    # List identifiers only (TITLE/USERNAME).
     command "$pass_bin" show 2>/dev/null
+}
+
+# Remove shell-escaping backslashes before matching.
+_pass_completion_unescape_prefix() {
+    local input=${1-} output= char escaped=0 i
+
+    for ((i = 0; i < ${#input}; i++)); do
+        char=${input:i:1}
+
+        if (( escaped )); then
+            output+=$char
+            escaped=0
+        elif [[ $char == \\ ]]; then
+            escaped=1
+        else
+            output+=$char
+        fi
+    done
+
+    printf '%s' "$output"
 }
 
 _pass_completion_add_matches() {
@@ -35,10 +52,14 @@ _pass_completion_entry_candidates() {
     local ids entry title seen_title duplicate
     local -a titles=()
 
+    # Compare unescaped input against stored identifiers.
+    prefix=$(_pass_completion_unescape_prefix "$prefix")
+
     ids=$(_pass_completion_fetch_ids) || return 0
 
     if [[ $prefix == */* ]]; then
         # Complete full TITLE/USERNAME identifiers.
+        compopt -o filenames 2>/dev/null || :
         compopt +o nospace 2>/dev/null || :
 
         while IFS= read -r entry || [[ -n $entry ]]; do
@@ -52,7 +73,7 @@ _pass_completion_entry_candidates() {
         return 0
     fi
 
-    # Before the slash, complete distinct titles only.
+    # Collect distinct titles.
     while IFS= read -r entry || [[ -n $entry ]]; do
         [[ -n $entry ]] || continue
 
@@ -69,8 +90,8 @@ _pass_completion_entry_candidates() {
         [[ $duplicate == yes ]] || titles+=("$title")
     done <<< "$ids"
 
-    # Leave the cursor ready for the user to type /.
-    compopt -o nospace 2>/dev/null || :
+    # Complete titles and automatically append /.
+    compopt -o filenames -o nospace 2>/dev/null || :
 
     for title in "${titles[@]}"; do
         if [[ ${title,,} == "${prefix,,}"* ]]; then
@@ -81,11 +102,10 @@ _pass_completion_entry_candidates() {
 
 _pass_completion() {
     local cur command_name previous
-
     COMPREPLY=()
     cur=${COMP_WORDS[COMP_CWORD]-}
 
-    # Complete commands.
+    # Commands.
     if (( COMP_CWORD == 1 )); then
         _pass_completion_add_matches "$cur" \
             init open close lock rekey add edit show copy delete otp qr generate gen
@@ -150,4 +170,6 @@ _pass_completion() {
     return 0
 }
 
+# Enable automatic escaping of spaces and special characters.
 complete -o filenames -F _pass_completion pass
+
