@@ -1,5 +1,5 @@
 #!/bin/sh
-# GPG-backed password store. POSIX shell.
+# AESCRPT3-backed password store with GPG-agent pinentry. POSIX shell.
 umask 077
 : "${HOME:?HOME is not set}"
 
@@ -11,11 +11,19 @@ case "$0" in
 esac
 PASS_DIR=$(CDPATH= cd -P "$(dirname "$PASS_SCRIPT")" 2>/dev/null && pwd) ||
     PASS_DIR=.
+AESCRYPT=$PASS_DIR/aescrypt
+
+# Argon2d settings used whenever this script encrypts or re-encrypts the DB.
+# Memory is in KiB. These defaults match aescrypt; allowed ranges are:
+# memory 65536..8388608 KiB, iterations 1..32, parallelism 1..64.
+ARGON2D_MEMORY_KIB=976562
+ARGON2D_ITERATIONS=6
+ARGON2D_PARALLELISM=8
 
 DB=${PASS_DB:-$HOME/passwords}
 TAB=$(printf '\t')
 EDITOR_CMD=${VISUAL:-${EDITOR:-vi}}
-WORK= NEWDB= DB_WAS_OLD=no
+WORK= DB_WAS_OLD=no
 CACHE_SECONDS=300
 CACHE_DIR= CACHE_DATABASE= CACHE_STATE= CACHE_CLEANER_PID=
 ECHO_DISABLED=no
@@ -29,7 +37,6 @@ restore_echo() {
 cleanup() {
     restore_echo
     [ -z "$WORK" ] || [ ! -d "$WORK" ] || rm -rf "$WORK"
-    [ -z "$NEWDB" ] || [ ! -f "$NEWDB" ] || rm -f "$NEWDB"
 }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 trap cleanup 0
@@ -56,6 +63,8 @@ agent_clear_passphrase() {
 }
 
 prompt_master_password() {
+    command -v gpg-connect-agent >/dev/null 2>&1 ||
+        die "gpg-connect-agent is required to use GPG-agent pinentry."
     prompt_mode=$1
     case "$prompt_mode" in
         new)
@@ -138,6 +147,8 @@ EOF
 }
 
 make_work() {
+    [ -x "$AESCRYPT" ] ||
+        die "aescrypt not found or not executable: $AESCRYPT"
     [ -n "$WORK" ] && return 0
     [ -d /dev/shm ] && [ -w /dev/shm ] ||
         die "/dev/shm is not available or writable."
@@ -502,12 +513,18 @@ decrypt_db() {
     db_signature=$(cache_signature) || die "Cannot calculate database checksum."
     cache_read "$db_signature" && return 0
 
+    # Refuse legacy GPG/other formats before asking for a password three times.
+    # AESCRPT3 is the current aescrypt file identifier.
+    db_magic=$(dd if="$DB" bs=8 count=1 2>/dev/null) ||
+        die "Cannot read database header."
+    [ "$db_magic" = AESCRPT3 ] ||
+        die "Database is not an AESCRPT3 file. GPG-encrypted and older-format databases need a one-time migration first."
+
     attempt=1
     while :; do
         [ -s "$WORK/passphrase" ] || prompt_master_password unlock
-        if gpg --batch --quiet --pinentry-mode loopback \
-            --passphrase-file "$WORK/passphrase" \
-            --decrypt --output "$WORK/decrypted" "$DB"; then
+        rm -f "$WORK/decrypted"
+        if "$AESCRYPT" -d -P "$WORK/passphrase" "$DB" "$WORK/decrypted"; then
             break
         fi
         rm -f "$WORK/decrypted" "$WORK/passphrase"
@@ -552,27 +569,15 @@ decrypt_db() {
 encrypt_db() {
     [ -s "$WORK/passphrase" ] ||
         die "Database password is not available. Unlock the database again."
-    NEWDB=$(mktemp "$DB.tmp.XXXXXX") ||
-        die "Cannot create encrypted database temporary file."
-    chmod 600 "$NEWDB" || die "Cannot secure encrypted temporary file."
-
-    if ! gpg --batch --quiet --yes --pinentry-mode loopback \
-        --passphrase-file "$WORK/passphrase" \
-        --compress-algo bzip2 \
-        --compress-level 9 \
-        --symmetric --cipher-algo AES256 \
-        --output "$NEWDB" "$1"; then
-        rm -f "$NEWDB"
-        NEWDB=
+    # aescrypt -f performs its own ciphertext staging and atomic replacement.
+    # -P supplies the pinentry result from the private /dev/shm password file.
+    if ! "$AESCRYPT" -e -f \
+        -m "$ARGON2D_MEMORY_KIB" \
+        -i "$ARGON2D_ITERATIONS" \
+        -p "$ARGON2D_PARALLELISM" \
+        -P "$WORK/passphrase" "$1" "$DB"; then
         return 1
     fi
-
-    if ! chmod 600 "$NEWDB" || ! mv -f "$NEWDB" "$DB"; then
-        rm -f "$NEWDB"
-        NEWDB=
-        return 1
-    fi
-    NEWDB=
     if [ "$1" != "$WORK/database" ]; then
         cp "$1" "$WORK/database" || die "Cannot update decrypted cache."
     fi
@@ -595,8 +600,8 @@ init_db() {
     printf 'PASSDB\tSYMMETRIC\n' > "$WORK/database" ||
         die "Cannot create database header."
     chmod 600 "$WORK/database" || die "Cannot secure database."
-    encrypt_db "$WORK/database" || die "GPG symmetric encryption failed."
-    printf 'Initialized symmetric encrypted database: %s\n' "$DB"
+    encrypt_db "$WORK/database" || die "aescrypt encryption failed."
+    printf 'Initialized AES-256-GCM encrypted database: %s\n' "$DB"
 }
 
 rekey_db() {
@@ -684,7 +689,7 @@ store_record() {
     enc_user=$(encode_value "$key_username")
     remove_record "$enc_title" "$enc_user"
     append_current_record "$WORK/updated"
-    encrypt_db "$WORK/updated" || die "GPG symmetric encryption failed."
+    encrypt_db "$WORK/updated" || die "aescrypt encryption failed."
 }
 
 read_secret() {
@@ -1045,7 +1050,7 @@ delete_entry() {
         *) printf 'Cancelled.\n'; return 0 ;;
     esac
     remove_record "$(encode_value "$title")" "$(encode_value "$username")"
-    encrypt_db "$WORK/updated" || die "GPG symmetric encryption failed."
+    encrypt_db "$WORK/updated" || die "aescrypt encryption failed."
     printf 'Entry deleted.\n'
 }
 
