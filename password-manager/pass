@@ -1,5 +1,5 @@
 #!/bin/sh
-# GPG-backed password store. POSIX shell.
+# Argon2d/AES-256-GCM password store. POSIX shell.
 umask 077
 : "${HOME:?HOME is not set}"
 
@@ -17,6 +17,12 @@ TAB=$(printf '\t')
 EDITOR_CMD=${VISUAL:-${EDITOR:-vi}}
 WORK= NEWDB= DB_WAS_OLD=no
 CACHE_SECONDS=300
+
+# Argon2d settings used for every newly encrypted/re-encrypted database.
+# Change these numbers if you have weaker/stronger PC
+PASS_ARGON2_ITERATIONS=${PASS_ARGON2_ITERATIONS:-6}
+PASS_ARGON2_MEMORY=${PASS_ARGON2_MEMORY:-976563}
+PASS_ARGON2_PARALLELISM=${PASS_ARGON2_PARALLELISM:-8}
 CACHE_DIR= CACHE_DATABASE= CACHE_STATE= CACHE_CLEANER_PID=
 ECHO_DISABLED=no
 
@@ -35,54 +41,56 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
-# Tell gpg-agent which terminal should receive pinentry prompts.
-prepare_pinentry() {
-    if [ -n "${GPG_TTY:-}" ]; then
-        export GPG_TTY
-    else
-        GPG_TTY=$(sh -c 'tty < /dev/tty' 2>/dev/null) || GPG_TTY=
-        [ -z "$GPG_TTY" ] || export GPG_TTY
-    fi
-    if command -v gpg-connect-agent >/dev/null 2>&1; then
-        printf 'updatestartuptty\n/bye\n' |
-            gpg-connect-agent --quiet >/dev/null 2>&1 || :
-    fi
-}
-
-agent_clear_passphrase() {
-    command -v gpg-connect-agent >/dev/null 2>&1 || return 0
-    printf 'CLEAR_PASSPHRASE pass:master\n/bye\n' |
-        gpg-connect-agent --quiet >/dev/null 2>&1 || :
+# Passprompt writes the entered password to stdout; redirect it directly into
+# a private mode-0600 file under WORK (/dev/shm). The password never enters
+# a shell variable or process argument.
+prompt_secret_to_file() {
+    prompt_text=$1
+    prompt_output=$2
+    [ -x "$PASS_DIR/passprompt" ] ||
+        die "Custom password prompt not found or not executable: $PASS_DIR/passprompt"
+    "$PASS_DIR/passprompt" --message "$prompt_text" > "$prompt_output"
 }
 
 prompt_master_password() {
     prompt_mode=$1
-    case "$prompt_mode" in
-        new)
-            agent_clear_passphrase
-            agent_command='GET_PASSPHRASE --data --repeat=1 pass:master X Enter+new+database+password X'
-            ;;
-        retry)
-            agent_command='GET_PASSPHRASE --data pass:master Incorrect+database+password Enter+database+password X'
-            ;;
-        *)
-            agent_command='GET_PASSPHRASE --data pass:master X Enter+database+password X'
-            ;;
-    esac
-    prepare_pinentry
     pass_tmp=$(mktemp "$WORK/passphrase.XXXXXX") ||
         die "Cannot create RAM passphrase file."
-    if ! {
-        printf '%s\n' "$agent_command"
-        printf '/bye\n'
-    } | gpg-connect-agent --quiet --decode 2>/dev/null |
-        sed -n 's/^D //p' > "$pass_tmp"; then
-        rm -f "$pass_tmp"
-        die "Pinentry failed while requesting the database password."
-    fi
+
+    case "$prompt_mode" in
+        new)
+            confirm_tmp=$(mktemp "$WORK/passphrase-confirm.XXXXXX") || {
+                rm -f "$pass_tmp"
+                die "Cannot create RAM password confirmation file."
+            }
+            if ! prompt_secret_to_file 'Enter a new database password:' "$pass_tmp" ||
+               ! prompt_secret_to_file 'Confirm the new database password:' "$confirm_tmp"; then
+                rm -f "$pass_tmp" "$confirm_tmp"
+                die "Password entry was cancelled."
+            fi
+            if ! cmp -s "$pass_tmp" "$confirm_tmp"; then
+                rm -f "$pass_tmp" "$confirm_tmp"
+                die "The database passwords did not match."
+            fi
+            rm -f "$confirm_tmp"
+            ;;
+        retry)
+            if ! prompt_secret_to_file 'Incorrect password. Enter database password again:' "$pass_tmp"; then
+                rm -f "$pass_tmp"
+                die "Password entry was cancelled."
+            fi
+            ;;
+        *)
+            if ! prompt_secret_to_file 'Enter database password:' "$pass_tmp"; then
+                rm -f "$pass_tmp"
+                die "Password entry was cancelled."
+            fi
+            ;;
+    esac
+
     [ -s "$pass_tmp" ] || {
         rm -f "$pass_tmp"
-        die "Pinentry was cancelled or returned an empty database password."
+        die "The password dialog returned an empty password."
     }
     chmod 600 "$pass_tmp" || die "Cannot secure RAM passphrase file."
     mv -f "$pass_tmp" "$WORK/passphrase" ||
@@ -217,7 +225,6 @@ cache_clear() {
         "$CACHE_DIR"/meta.* "$CACHE_DIR"/passphrase.* \
         "$CACHE_DIR/last-used" 2>/dev/null || :
     rm -rf "$CACHE_DIR/cleaner.lock" 2>/dev/null || :
-    agent_clear_passphrase
 }
 
 cache_signature() {
@@ -505,9 +512,8 @@ decrypt_db() {
     attempt=1
     while :; do
         [ -s "$WORK/passphrase" ] || prompt_master_password unlock
-        if gpg --batch --quiet --pinentry-mode loopback \
-            --passphrase-file "$WORK/passphrase" \
-            --decrypt --output "$WORK/decrypted" "$DB"; then
+        if "$PASS_DIR/passcrypt" -d -P "$WORK/passphrase" \
+            "$DB" "$WORK/decrypted"; then
             break
         fi
         rm -f "$WORK/decrypted" "$WORK/passphrase"
@@ -556,12 +562,9 @@ encrypt_db() {
         die "Cannot create encrypted database temporary file."
     chmod 600 "$NEWDB" || die "Cannot secure encrypted temporary file."
 
-    if ! gpg --batch --quiet --yes --pinentry-mode loopback \
-        --passphrase-file "$WORK/passphrase" \
-        --compress-algo bzip2 \
-        --compress-level 9 \
-        --symmetric --cipher-algo AES256 \
-        --output "$NEWDB" "$1"; then
+    if ! "$PASS_DIR/passcrypt" -e -P "$WORK/passphrase" \
+        -t "$PASS_ARGON2_ITERATIONS" -m "$PASS_ARGON2_MEMORY" \
+        -p "$PASS_ARGON2_PARALLELISM" "$1" "$NEWDB"; then
         rm -f "$NEWDB"
         NEWDB=
         return 1
@@ -595,20 +598,19 @@ init_db() {
     printf 'PASSDB\tSYMMETRIC\n' > "$WORK/database" ||
         die "Cannot create database header."
     chmod 600 "$WORK/database" || die "Cannot secure database."
-    encrypt_db "$WORK/database" || die "GPG symmetric encryption failed."
+    encrypt_db "$WORK/database" || die "passcrypt encryption failed."
     printf 'Initialized symmetric encrypted database: %s\n' "$DB"
 }
 
 rekey_db() {
     [ "$#" -eq 0 ] || usage
     decrypt_db
-    # GPG-agent pinentry requests and confirms the replacement password.
+    # The GTK/Qt prompt confirms the replacement password before rekeying.
     cp "$WORK/passphrase" "$WORK/old-passphrase" ||
         die "Cannot preserve current database password."
     ask_new_database_password
     if ! encrypt_db "$WORK/database"; then
         cp "$WORK/old-passphrase" "$WORK/passphrase" || :
-        agent_clear_passphrase
         cache_touch
         die "Unable to re-encrypt database; the old database password was restored."
     fi
@@ -684,7 +686,7 @@ store_record() {
     enc_user=$(encode_value "$key_username")
     remove_record "$enc_title" "$enc_user"
     append_current_record "$WORK/updated"
-    encrypt_db "$WORK/updated" || die "GPG symmetric encryption failed."
+    encrypt_db "$WORK/updated" || die "passcrypt encryption failed."
 }
 
 read_secret() {
@@ -1045,7 +1047,7 @@ delete_entry() {
         *) printf 'Cancelled.\n'; return 0 ;;
     esac
     remove_record "$(encode_value "$title")" "$(encode_value "$username")"
-    encrypt_db "$WORK/updated" || die "GPG symmetric encryption failed."
+    encrypt_db "$WORK/updated" || die "passcrypt encryption failed."
     printf 'Entry deleted.\n'
 }
 
